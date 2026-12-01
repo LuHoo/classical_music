@@ -276,7 +276,7 @@ Geaccepteerde URL-vormen (fail-closed op alles anders): `https://tidal.com/brows
 | `--update-existing` | Staat toe een bestaand `data/recordings/`-bestand met hetzelfde album-URL expliciet uit te breiden; een bestaande ID zonder deze vlag is een fout |
 | `--no-external-lookups` | Schakelt de adviserende MusicBrainz-suggesties in het nul-match-drooglooprapport uit (volledig offline droogloop) |
 | `--verbose-unattributed` | Print bij het rapport van niet-toegeschreven docs-regels de volledige lijst in plaats van het standaardoverzicht |
-| `--canonize` | Canoniseert voorgestelde nieuwe werken als onderdeel van deze registratie (#327): bij een track zonder canoniek werk schrijft het script een nieuwe `data/works/`-definitie als de ISRC-keten exact één MusicBrainz-werk oplevert waarvan de componist de unieke canonieke persoon uit het track-bewijs is. Zonder deze vlag blijven voorstellen adviserend in het rapport |
+| `--canonize` | Canoniseert voorgestelde nieuwe werken als onderdeel van deze registratie (#327): bij een track zonder canoniek werk schrijft het script een nieuwe `data/works/`-definitie én een bijbehorende singleton `data/work-groups/`-definitie als de ISRC-keten exact één MusicBrainz-werk oplevert waarvan de componist de unieke canonieke persoon uit het track-bewijs is. De Work Group krijgt ID `<work-id>-group`, dezelfde componist en titel; er wordt geen relatie met een bestaande Work Group afgeleid. Bestaande of dubbele Work- en Work Group-ID's blokkeren de hele canonisatie vóór het schrijven. Zonder deze vlag blijven voorstellen adviserend in het rapport |
 | `--issue NR` | Issue-nummer van het curator-vergelijkingsissue: noemt de playlist `Curator <datum> Issue #<nr>` en maakt haar alleen aan voor het werk van `--work`. `--issue` en `--work` worden samen gegeven; zonder beiden wordt geen playlist aangemaakt |
 | `--work WORK_ID` | Canoniek work-ID dat aan het issue gebonden is; de vergelijkingsplaylist wordt alleen voor dit werk aangemaakt. Faalt expliciet als dat werk op dit album geen kandidaat met bestaande TIDAL-verankerende aanbeveling is |
 | `--whole-recording` | Alleen met `--issue` (route A, #450): bindt élk vergelijkbaar werk aan het issue en plant één gecombineerde vergelijkingsplaylist (alle huidige aanbevelingen in albumvolgorde, dan alle kandidaten). Faalt fail-closed op de hele run als één ankeruitbreiding mislukt. Niet te combineren met `--work` |
@@ -296,15 +296,21 @@ TIDAL-trackmetadata) → MusicBrainz-opname → werk-relatie, aangevuld met de
 Wikidata-entiteit van dat werk en het label van het album. Oplevert die keten
 exact één werk waarvan de componist de unieke canonieke persoon is uit het
 bewijs rond de track (album-/trackartiesten, credits of albumtitel), dan
-proponeert het script een volledige `data/works/`-definitie (id, titel,
-componist, catalogusnummers uit de tracktekst). Fail-closed geldt onverkort:
+stelt het script een `data/works/`-definitie (id, Work Group-ID, titel,
+componist, catalogusnummers uit de tracktekst) en een singleton
+`data/work-groups/`-definitie (ID, componist en titel van die Work). De groep
+wordt niet aan een bestaande Work Group gekoppeld: `--canonize` maakt alleen
+deze expliciete singleton aan en leidt geen gedeelde artistieke familie af.
+Fail-closed geldt onverkort:
 geen voorstel bij een niet-canonieke componist (personen worden nooit verzonnen),
 bij meerdere kandidaten of zonder ISRC, en een bestaand werkbestand wordt nooit
-overgeschreven. Met `--canonize --dry-run` zie je de voorgestelde YAML; met
-`--canonize` (apply) worden de werkbestanden geschreven en de tracks in
-dezelfde run als `candidate` geregistreerd. De externe identifiers (ISRC,
+overgeschreven; een bestaande of dubbele Work Group-ID blokkeert eveneens
+canonisatie. Met `--canonize --dry-run` zie je beide voorgestelde YAML-bestanden;
+met `--canonize` (apply) worden de Work Group en Work geschreven en de tracks
+in dezelfde run als `candidate` geregistreerd. De externe identifiers (ISRC,
 MusicBrainz, Wikidata) blijven bewijs, nooit identiteit: ze staan in het
-rapport als `proposed_works`-evidence en gaan niet in de werkdefinitie zelf.
+rapport als `proposed_works`-evidence en gaan niet in de Work- of Work
+Group-definitie zelf.
 
 Matching per track (nooit gokken): een track wordt aan exact één canoniek werk
 toegewezen als de werkstitel of een alias in de titel- **of versie**-tekst van de

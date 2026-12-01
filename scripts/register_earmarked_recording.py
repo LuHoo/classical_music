@@ -24,7 +24,8 @@ With --canonize, tracks without a canonical work are canonized as part of the
 registration (#327): a new ``data/works/`` definition is written when the ISRC
 chain (ISRC -> MusicBrainz recording -> work, advisory) yields exactly one
 work whose composer is the unique canonical person evidenced around the track.
-Without --canonize such proposals stay advisory in the report.
+An accompanying singleton ``data/work-groups/`` definition is written for that
+new work. Without --canonize such proposals stay advisory in the report.
 
 Matching evidence per track (never guessing): canonical work title or alias
 contained in title/version text, or a shared catalogue token (D, BWV, RV, Op,
@@ -895,15 +896,81 @@ def build_work_proposals(matches, persons, album, suggest_client):
                     'title': suggestion['title'],
                     'composer_id': pid,
                     'catalogue': catalogue_labels(text) or None,
-                    'aliases': [],
                     'evidence': {'isrc': isrc,
                                  'musicbrainz_work_id': suggestion['musicbrainz_work_id'],
                                  'musicbrainz_recording_id': suggestion.get('musicbrainz_recording_id'),
                                  'wikidata_url': suggestion.get('wikidata_url'),
                                  'track_title': track['title'],
                                  'label': album.get('label')}}
+        proposal['work_group_id'] = proposal['work_id'] + '-group'
         proposals.append(proposal)
     return proposals
+
+
+def work_group_document(proposal):
+    """A new canonized Work starts in its own group; no family is inferred."""
+    document = {'id': proposal['work_group_id'],
+                'composer_id': proposal['composer_id'],
+                'title': proposal['title']}
+    if proposal.get('catalogue') is not None:
+        document['catalogue'] = proposal['catalogue']
+    return document
+
+
+def validate_work_proposals(root, proposals, persons):
+    """Preflight every proposed Work and singleton group before writing any."""
+    work_ids, group_ids = set(), set()
+    for entity_type, ids in (('works', work_ids), ('work-groups', group_ids)):
+        for path in sorted((Path(root) / 'data' / entity_type).rglob('*.yaml')):
+            data = read_yaml(path)
+            if isinstance(data, dict) and isinstance(data.get('id'), str):
+                ids.add(data['id'])
+
+    proposed_work_ids, proposed_group_ids = set(), set()
+    for proposal in proposals:
+        work_id = proposal.get('work_id')
+        group_id = proposal.get('work_group_id')
+        composer_id = proposal.get('composer_id')
+        title = proposal.get('title')
+        require(isinstance(work_id, str) and work_id,
+                'Cannot canonize Work without a valid id')
+        require(isinstance(group_id, str) and group_id,
+                f'Cannot canonize {work_id}: no Work Group id was proposed')
+        require(isinstance(title, str) and title,
+                f'Cannot canonize {work_id}: no title was proposed')
+        require(isinstance(composer_id, str) and composer_id in persons,
+                f'Cannot canonize {work_id}: composer {composer_id!r} is not canonical')
+        require(work_id not in work_ids and work_id not in proposed_work_ids,
+                f'Work id already exists: {work_id}; refusing to overwrite or duplicate it')
+        require(group_id not in group_ids and group_id not in proposed_group_ids,
+                f'Work Group id already exists: {group_id}; refusing to overwrite or duplicate it')
+        require(not (Path(root) / 'data/works' / (work_id + '.yaml')).exists(),
+                f'Work file already exists: {work_id}.yaml; refusing to overwrite it')
+        require(not (Path(root) / 'data/work-groups' / (group_id + '.yaml')).exists(),
+                f'Work Group file already exists: {group_id}.yaml; refusing to overwrite it')
+        proposed_work_ids.add(work_id)
+        proposed_group_ids.add(group_id)
+
+
+def write_work_group(root, proposal):
+    """Write the singleton group paired with a proposed Work."""
+    document = work_group_document(proposal)
+    path = Path(root) / 'data/work-groups' / (proposal['work_group_id'] + '.yaml')
+    require(not path.exists(),
+            f'Work Group file already exists: {path.name}; refusing to overwrite it')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('w', encoding='utf-8') as handle:
+        yaml.dump(document, handle)
+    return path
+
+
+def work_document(proposal):
+    document = {'id': proposal['work_id']}
+    document.update({key: value for key, value in proposal.items()
+                     if key not in ('work_id', 'work_group_id', 'evidence')
+                     and value is not None})
+    document['work_group_id'] = proposal['work_group_id']
+    return document
 
 
 def write_work(root, proposal):
@@ -911,12 +978,9 @@ def write_work(root, proposal):
     path = Path(root) / 'data/works' / (proposal['work_id'] + '.yaml')
     require(not path.exists(),
             f'Work file already exists: {path.name}; refusing to overwrite it')
-    document = {'id': proposal['work_id']}
-    document.update({key: value for key, value in proposal.items()
-                     if key not in ('work_id', 'evidence') and value is not None})
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('w', encoding='utf-8') as handle:
-        yaml.dump(document, handle)
+        yaml.dump(work_document(proposal), handle)
     return path
 
 
@@ -1599,14 +1663,22 @@ def run(root, url, *, dry_run=False, recording_id=None, update_existing=False,
     # registering the album, not as a separate manual step. Proposals are
     # fail-closed (unique ISRC-chain work + canonical composer evidence) and
     # are only written with --canonize.
-    proposals, canonized = [], []
+    proposals, canonized, canonized_groups = [], [], []
     if (canonize or dry_run or create_parking_issue) and any(m['state'] != 'matched'
                                                             for m in matches):
         suggest = suggest_client if suggest_client is not None else SuggestionClient()
         proposals = build_work_proposals(matches, persons, album, suggest)
         if canonize and not dry_run and proposals:
-            written_paths = [write_work(root, proposal) for proposal in proposals]
-            canonized = [str(path.relative_to(root)) for path in written_paths]
+            validate_work_proposals(root, proposals, persons)
+            for proposal in proposals:
+                group_path = write_work_group(root, proposal)
+                try:
+                    work_path = write_work(root, proposal)
+                except (OSError, ValueError):
+                    group_path.unlink(missing_ok=True)
+                    raise
+                canonized_groups.append(str(group_path.relative_to(root)))
+                canonized.append(str(work_path.relative_to(root)))
             works = load_works(root)
             matches = match_works(tracks, works, persons, album['artists'], album.get('title', ''))
             recording, unmatched_tracks = build_recording(
@@ -1719,6 +1791,7 @@ def run(root, url, *, dry_run=False, recording_id=None, update_existing=False,
               'unattributed_recommendation_lines': unattributed,
               'unattributed_breakdown': breakdown,
               'proposed_works': proposals,
+              'canonized_work_groups': canonized_groups,
               'canonized_works': canonized}
     output = {'recording': recording, 'report': report, 'dry_run': dry_run}
     if dry_run and not recording['works'] and report['unmatched_track_details']:
@@ -1957,11 +2030,17 @@ def print_report(result, *, verbose_unattributed=False):
               + f", label: {proposal['evidence'].get('label') or 'unknown'})")
     if result['dry_run'] and report.get('proposed_works'):
         for proposal in report['proposed_works']:
-            print(f"--- Proposed data/works/{proposal['work_id']}.yaml (apply with --canonize) ---")
-            print(dump_yaml({key: value for key, value in proposal.items()
-                             if key != 'evidence' and value is not None}), end='')
-            print('--- End of proposed work ---')
+            group_path = f"data/work-groups/{proposal['work_group_id']}.yaml"
+            print(f"--- Proposed {group_path} (apply with --canonize) ---")
+            print(dump_yaml(work_group_document(proposal)), end='')
+            print('--- End of proposed Work Group ---')
+            work_path = f"data/works/{proposal['work_id']}.yaml"
+            print(f"--- Proposed {work_path} (apply with --canonize) ---")
+            print(dump_yaml(work_document(proposal)), end='')
+            print('--- End of proposed Work ---')
     if report.get('canonized_works'):
+        print('  Canonized Work Groups: '
+              + ', '.join(report['canonized_work_groups']))
         print('  Canonized new works: ' + ', '.join(report['canonized_works']))
     if result['dry_run']:
         print('--- Proposed data/recordings YAML ---')
