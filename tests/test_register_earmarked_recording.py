@@ -10,6 +10,7 @@ sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(ROOT / 'src'))
 
 import register_earmarked_recording as reg
+from classical_music.validation.validator import DataValidator
 
 
 ALBUM = '987654'
@@ -1160,18 +1161,32 @@ class CanonizeCase(unittest.TestCase):
     def setUp(self):
         import tempfile
         self.root = Path(tempfile.mkdtemp())
-        for name in ('works', 'persons', 'artists', 'performances', 'recordings'):
+        for name in ('works', 'work-groups', 'persons', 'artists', 'performances', 'recordings'):
             (self.root / 'data' / name).mkdir(parents=True)
         (self.root / 'docs').mkdir()
-        for name in ('data/works/w1.yaml', 'data/persons/p1.yaml',
+        for name in ('data/works/w1.yaml', 'data/work-groups/g1.yaml', 'data/persons/p1.yaml',
                      'data/artists/performers.yaml', 'docs/composer.md'):
             Path(self.root, name).touch()
         self.documents = {
             str(self.root / 'data/works/w1.yaml'): {
-                'id': 'work-a', 'title': 'Symphonie fantastique', 'composer_id': 'hector-berlioz'},
+                'id': 'work-a', 'work_group_id': 'group-a',
+                'title': 'Fantasie in F Minor, D. 940', 'composer_id': 'franz-schubert'},
+            str(self.root / 'data/work-groups/g1.yaml'): {
+                'id': 'group-a', 'title': 'Fantasie in F Minor, D. 940',
+                'composer_id': 'franz-schubert'},
             str(self.root / 'data/persons/p1.yaml'): {'id': 'franz-schubert', 'name': 'Franz Schubert'},
             str(self.root / 'data/artists/performers.yaml'): {'artists': []},
         }
+        Path(self.root, 'data/works/w1.yaml').write_text(
+            'id: work-a\nwork_group_id: group-a\ncomposer_id: franz-schubert\n'
+            'title: Fantasie in F Minor, D. 940\n', encoding='utf-8')
+        Path(self.root, 'data/work-groups/g1.yaml').write_text(
+            'id: group-a\ncomposer_id: franz-schubert\ntitle: Fantasie in F Minor, D. 940\n',
+            encoding='utf-8')
+        Path(self.root, 'data/persons/p1.yaml').write_text(
+            'id: franz-schubert\nname: Franz Schubert\n', encoding='utf-8')
+        Path(self.root, 'data/artists/performers.yaml').write_text(
+            'artists: []\n', encoding='utf-8')
         self._read_yaml = reg.read_yaml
 
         def read(path):
@@ -1202,12 +1217,17 @@ class CanonizeCase(unittest.TestCase):
     def works_dir(self):
         return list((self.root / 'data/works').glob('franz-schubert-lebenssturme*.yaml'))
 
+    def work_groups_dir(self):
+        return list((self.root / 'data/work-groups').glob('franz-schubert-lebenssturme*.yaml'))
+
     def test_dry_run_proposes_new_work_from_isrc_chain(self):
         result = self.run_script(dry_run=True)
         proposals = result['report']['proposed_works']
         self.assertEqual(len(proposals), 1)
         proposal = proposals[0]
         self.assertEqual(proposal['work_id'], 'franz-schubert-lebenssturme-d-947')
+        self.assertEqual(proposal['work_group_id'],
+                         'franz-schubert-lebenssturme-d-947-group')
         self.assertEqual(proposal['composer_id'], 'franz-schubert')
         self.assertEqual(proposal['catalogue'], {'d': 'D. 947'})
         self.assertEqual(proposal['evidence']['isrc'], self.ISRC)
@@ -1218,13 +1238,16 @@ class CanonizeCase(unittest.TestCase):
         self.assertEqual(proposal['evidence']['label'], 'Philips')
         # Advisory only: nothing written on a dry run.
         self.assertEqual(self.works_dir(), [])
+        self.assertEqual(self.work_groups_dir(), [])
         self.assertEqual(list((self.root / 'data/recordings').glob('*.y*ml')), [])
         self.assertIn('--canonize', result['note'])
 
     def test_dry_run_canonize_writes_nothing(self):
         result = self.run_script(dry_run=True, canonize=True)
         self.assertEqual(self.works_dir(), [])
+        self.assertEqual(self.work_groups_dir(), [])
         self.assertEqual(result['report']['canonized_works'], [])
+        self.assertEqual(result['report']['canonized_work_groups'], [])
         self.assertTrue(result['report']['proposed_works'])
 
     def test_apply_without_canonize_stays_fail_closed(self):
@@ -1236,19 +1259,43 @@ class CanonizeCase(unittest.TestCase):
         user = FakeUserClient()
         result = self.run_script(canonize=True, user_client_factory=lambda: user)
         work_path = self.root / 'data/works/franz-schubert-lebenssturme-d-947.yaml'
+        group_path = self.root / 'data/work-groups/franz-schubert-lebenssturme-d-947-group.yaml'
         self.assertTrue(work_path.exists())
+        self.assertTrue(group_path.exists())
         saved_work = self._read_yaml(work_path)
         self.assertEqual(saved_work['id'], 'franz-schubert-lebenssturme-d-947')
         self.assertEqual(saved_work['title'], 'Lebensstürme, D. 947')
         self.assertEqual(saved_work['composer_id'], 'franz-schubert')
+        self.assertEqual(saved_work['work_group_id'], 'franz-schubert-lebenssturme-d-947-group')
         self.assertEqual(saved_work['catalogue'], {'d': 'D. 947'})
         self.assertNotIn('evidence', saved_work)
+        saved_group = self._read_yaml(group_path)
+        self.assertEqual(saved_group, {
+            'id': 'franz-schubert-lebenssturme-d-947-group',
+            'composer_id': 'franz-schubert',
+            'title': 'Lebensstürme, D. 947',
+            'catalogue': {'d': 'D. 947'},
+        })
+        self.assertNotIn('external_ids', saved_group)
+        validation = DataValidator(self.root).run()
+        self.assertEqual(validation.findings, [])
         self.assertEqual(result['report']['canonized_works'],
                          ['data/works/franz-schubert-lebenssturme-d-947.yaml'])
+        self.assertEqual(result['report']['canonized_work_groups'],
+                         ['data/work-groups/franz-schubert-lebenssturme-d-947-group.yaml'])
         candidates = [e for e in result['recording']['works'] if e.get('status') == 'candidate']
         self.assertEqual([c['work_id'] for c in candidates], ['franz-schubert-lebenssturme-d-947'])
         self.assertEqual(result['report']['unmatched_track_details'], [])
         self.assertTrue((self.root / 'data/recordings/schubert-piano-works.yml').exists())
+
+    def test_canonize_refuses_work_group_id_collision_before_writing(self):
+        path = self.root / 'data/work-groups/franz-schubert-lebenssturme-d-947-group.yaml'
+        path.write_text('id: franz-schubert-lebenssturme-d-947-group\n')
+        with self.assertRaisesRegex(ValueError, 'Work Group id already exists'):
+            self.run_script(canonize=True, user_client_factory=lambda: FakeUserClient())
+        self.assertEqual(self.works_dir(), [])
+        self.assertEqual(path.read_text(),
+                         'id: franz-schubert-lebenssturme-d-947-group\n')
 
     def test_canonize_refuses_to_overwrite_an_existing_work(self):
         # The work file exists on disk but is not canonical data (no title):
