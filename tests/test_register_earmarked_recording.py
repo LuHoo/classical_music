@@ -129,24 +129,45 @@ class FakeUserClient:
     def __init__(self):
         self.playlists = {}
         self.mutations = []
+        self.idempotent_responses = {}
+        self.fail_after_create = False
+        self.fail_after_append = False
+        self.corrupt_snapshot = False
 
     def request(self, path, method='GET', body=None, *, idempotency_key=None):
         if method == 'POST' and path == '/playlists':
+            if idempotency_key in self.idempotent_responses:
+                return self.idempotent_responses[idempotency_key]
             self.mutations.append(('create', body))
             pid = f'00000000-0000-0000-0000-{len(self.playlists) + 1:012d}'
             self.playlists[pid] = {'name': body['data']['attributes']['name'],
                                    'description': body['data']['attributes']['description'], 'items': []}
-            return {'data': {'id': pid}}
+            response = {'data': {'id': pid}}
+            self.idempotent_responses[idempotency_key] = response
+            if self.fail_after_create:
+                self.fail_after_create = False
+                raise ValueError('simulated lost create response')
+            return response
         if method == 'POST' and '/relationships/items' in path:
+            if idempotency_key in self.idempotent_responses:
+                return self.idempotent_responses[idempotency_key]
             pid = path.split('/')[2]
             self.mutations.append(('add', pid, body))
             self.playlists[pid]['items'].extend(row['id'] for row in body['data'])
-            return {}
+            response = {}
+            self.idempotent_responses[idempotency_key] = response
+            if self.fail_after_append:
+                self.fail_after_append = False
+                raise ValueError('simulated lost append response')
+            return response
         raise ValueError('Unexpected user client request: ' + method + ' ' + path)
 
     def snapshot(self, pid):
-        return {'playlist': {'id': pid, 'attributes': dict(self.playlists[pid],
-                                                            numberOfItems=len(self.playlists[pid]['items']))},
+        attributes = dict(self.playlists[pid],
+                          numberOfItems=len(self.playlists[pid]['items']))
+        if self.corrupt_snapshot:
+            attributes['name'] += ' (changed)'
+        return {'playlist': {'id': pid, 'attributes': attributes},
                 'items': [{'id': tid, 'type': 'tracks'} for tid in self.playlists[pid]['items']]}
 
 
@@ -1860,26 +1881,62 @@ class FakeGithubCli:
         self.available_flag = available
         self.existing = existing or []
         self.fail = fail
+        self.fail_auth = False
+        self.fail_before_create = False
+        self.fail_after_create = False
+        self.fail_after_comment = False
         self.comments = []
         self.created = []
+        self.created_issues = []
         self.queries = []
 
     def available(self):
         return self.available_flag
 
+    def authenticated(self):
+        if self.fail_auth:
+            raise ValueError('gh authentication failed')
+        return True
+
+    def issue_exists(self, number):
+        return True
+
     def find_open_issues(self, query):
         self.queries.append(query)
         if self.fail:
             raise ValueError('gh issue list failed: network unavailable')
-        return self.existing
+        return self.existing + self.created_issues
 
     def create_issue(self, title, body):
+        if self.fail_before_create:
+            self.fail_before_create = False
+            raise ValueError('simulated issue-create failure before acceptance')
+        issue = {'number': 999, 'title': title,
+                 'url': 'https://github.com/LuHoo/classical_music/issues/999',
+                 'body': body}
         self.created.append((title, body))
+        self.created_issues.append(issue)
+        if self.fail_after_create:
+            self.fail_after_create = False
+            raise ValueError('simulated lost issue-create response')
         return 'https://github.com/LuHoo/classical_music/issues/999'
 
     def comment_issue(self, number, body):
         self.comments.append((number, body))
+        if self.fail_after_comment:
+            self.fail_after_comment = False
+            raise ValueError('simulated lost comment response')
         return f'https://github.com/LuHoo/classical_music/issues/{number}#issuecomment-1'
+
+    def find_issues(self, query):
+        marker = query.strip('"')
+        return [issue for issue in self.created_issues
+                if marker in issue.get('body', '')]
+
+    def issue_comments(self, number):
+        return [{'body': body,
+                 'url': f'https://github.com/LuHoo/classical_music/issues/{number}#issuecomment-1'}
+                for comment_number, body in self.comments if comment_number == number]
 
 
 class IssueWorkflowCase(unittest.TestCase):
@@ -1950,7 +2007,8 @@ class IssueWorkflowCase(unittest.TestCase):
         self.recommendation_client.reset()
         kwargs.setdefault('read_client', self.client)
         kwargs.setdefault('catalog_factory', lambda album: self.recommendation_client)
-        return reg.run(self.root, ALBUM_URL, today='2026-10-18', **kwargs)
+        kwargs.setdefault('today', '2026-10-18')
+        return reg.run(self.root, ALBUM_URL, **kwargs)
         self.recommendation_client = FakeCatalogClient(album_doc_for('777'), [item_page([
             ('111', 'Symphonie fantastique: I. Rêveries',
              ('Hector Berlioz', 'Royal Concertgebouw Orchestra')),
@@ -2027,6 +2085,135 @@ class IssueWorkflowCase(unittest.TestCase):
         self.assertIsNone(result['comment_url'])
         self.assertIn('fallback', result['comment_notice'])
 
+    def test_tidal_uncertain_create_recovers_with_the_same_idempotency_key(self):
+        user = FakeUserClient()
+        user.fail_after_create = True
+        kwargs = {'issue': 435, 'user_client_factory': lambda: user,
+                  'selector': lambda options: 'work-a'}
+        first = self.run_script(**kwargs)
+        operation_id = first['operation']['id']
+        self.assertEqual(first['remote_status'], 'incomplete')
+        self.assertEqual(first['operation_error'], 'simulated lost create response')
+        self.assertEqual(len(user.mutations), 1)
+
+        recovered = self.run_script(**kwargs, today='2026-10-19',
+                                     recover_operation=operation_id)
+        self.assertEqual(recovered['remote_status'], 'complete')
+        self.assertEqual([row[0] for row in user.mutations], ['create', 'add'])
+        self.assertEqual(len(user.playlists), 1)
+        self.assertTrue(recovered['report']['playlist_plans'][0]['playlist_url'])
+        self.assertEqual(recovered['report']['playlist_plans'][0]['name'],
+                         'Curator 2026-10-18 Issue #435')
+
+        replayed = self.run_script(**kwargs)
+        self.assertEqual(replayed['remote_status'], 'complete')
+        self.assertEqual([row[0] for row in user.mutations], ['create', 'add'])
+
+        recording_path = self.root / 'data/recordings/test-album.yml'
+        recording_path.write_text('manually changed\n', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'differs from its journal'):
+            self.run_script(**kwargs)
+
+    def test_tidal_uncertain_append_is_verified_without_duplicate_tracks(self):
+        user = FakeUserClient()
+        user.fail_after_append = True
+        kwargs = {'issue': 435, 'user_client_factory': lambda: user,
+                  'selector': lambda options: 'work-a'}
+        first = self.run_script(**kwargs)
+        operation_id = first['operation']['id']
+        self.assertEqual(first['remote_status'], 'incomplete')
+        self.assertEqual([row[0] for row in user.mutations], ['create', 'add'])
+
+        recovered = self.run_script(**kwargs, recover_operation=operation_id)
+        self.assertEqual(recovered['remote_status'], 'complete')
+        self.assertEqual([row[0] for row in user.mutations], ['create', 'add'])
+        playlist = next(iter(user.playlists.values()))
+        self.assertEqual(playlist['items'], ['111', '112', '222', '223'])
+
+    def test_playlist_verification_failure_is_recoverable_without_duplicate_create(self):
+        user = FakeUserClient()
+        user.corrupt_snapshot = True
+        kwargs = {'issue': 435, 'user_client_factory': lambda: user,
+                  'selector': lambda options: 'work-a'}
+        first = self.run_script(**kwargs)
+        operation_id = first['operation']['id']
+        self.assertEqual(first['remote_status'], 'incomplete')
+        self.assertEqual([row[0] for row in user.mutations], ['create'])
+
+        user.corrupt_snapshot = False
+        recovered = self.run_script(**kwargs, recover_operation=operation_id)
+        self.assertEqual(recovered['remote_status'], 'complete')
+        self.assertEqual([row[0] for row in user.mutations], ['create', 'add'])
+        self.assertEqual(len(user.playlists), 1)
+
+    def test_uncertain_github_comment_is_found_before_retry(self):
+        user, gh = FakeUserClient(), FakeGithubCli()
+        gh.fail_after_comment = True
+        kwargs = {'issue': 435, 'comment': True,
+                  'user_client_factory': lambda: user, 'gh_client': gh,
+                  'selector': lambda options: 'work-a'}
+        first = self.run_script(**kwargs)
+        operation_id = first['operation']['id']
+        self.assertEqual(first['remote_status'], 'incomplete')
+        self.assertEqual(len(gh.comments), 1)
+
+        recovered = self.run_script(**kwargs, recover_operation=operation_id)
+        self.assertEqual(recovered['remote_status'], 'complete')
+        self.assertEqual(len(gh.comments), 1)
+        self.assertTrue(recovered['comment_url'])
+
+    def test_invalid_options_are_rejected_before_catalogue_reads(self):
+        with self.assertRaisesRegex(ValueError, 'positive integer'):
+            self.run_script(issue=0)
+        self.assertEqual(self.client.calls, [])
+
+    def test_github_authentication_failure_precedes_local_and_remote_writes(self):
+        user, gh = FakeUserClient(), FakeGithubCli()
+        gh.fail_auth = True
+        with self.assertRaisesRegex(ValueError, 'authentication failed'):
+            self.run_script(issue=435, comment=True,
+                            user_client_factory=lambda: user, gh_client=gh,
+                            selector=lambda options: 'work-a')
+        self.assertEqual(user.mutations, [])
+        self.assertEqual(list((self.root / 'data/recordings').glob('*.y*ml')), [])
+
+    def test_tidal_authentication_failure_precedes_local_and_github_writes(self):
+        gh = FakeGithubCli()
+
+        def unauthenticated_user():
+            raise ValueError('TIDAL user authorization is missing')
+
+        with self.assertRaisesRegex(ValueError, 'authorization is missing'):
+            self.run_script(issue=435, comment=True,
+                            user_client_factory=unauthenticated_user, gh_client=gh,
+                            selector=lambda options: 'work-a')
+        self.assertEqual(gh.comments, [])
+        self.assertEqual(list((self.root / 'data/recordings').glob('*.y*ml')), [])
+
+    def test_local_install_failure_precedes_external_playlist_writes(self):
+        from unittest.mock import patch
+
+        user = FakeUserClient()
+        with patch('classical_music.curator.install_changes',
+                   side_effect=OSError('simulated disk failure')):
+            with self.assertRaisesRegex(OSError, 'disk failure'):
+                self.run_script(issue=435, user_client_factory=lambda: user,
+                                selector=lambda options: 'work-a')
+        self.assertEqual(user.mutations, [])
+        self.assertEqual(list((self.root / 'data/recordings').glob('*.y*ml')), [])
+
+    def test_recording_stage_failure_precedes_external_playlist_writes(self):
+        from unittest.mock import patch
+
+        user = FakeUserClient()
+        with patch.object(reg, 'write_recording',
+                          side_effect=OSError('simulated recording write failure')):
+            with self.assertRaisesRegex(OSError, 'recording write failure'):
+                self.run_script(issue=435, user_client_factory=lambda: user,
+                                selector=lambda options: 'work-a')
+        self.assertEqual(user.mutations, [])
+        self.assertEqual(list((self.root / 'data/recordings').glob('*.y*ml')), [])
+
     def test_dry_run_never_comments_and_never_parks(self):
         gh = FakeGithubCli()
         self.run_script(dry_run=True, issue=435, comment=True,
@@ -2094,6 +2281,34 @@ class ParkingCase(ZeroMatchCase):
         self.assertEqual(gh.created, [])
         self.assertEqual(result['parking_issue']['state'], 'failed')
         self.assertIn('network unavailable', result['parking_issue']['error'])
+
+    def test_uncertain_parking_issue_create_is_recovered_by_marker(self):
+        gh = FakeGithubCli()
+        gh.fail_after_create = True
+        first = self.run_script(create_parking_issue=True, gh_client=gh)
+        operation_id = first['operation']['id']
+        self.assertEqual(first['remote_status'], 'incomplete')
+        self.assertEqual(len(gh.created), 1)
+
+        recovered = self.run_script(create_parking_issue=True, gh_client=gh,
+                                    recover_operation=operation_id)
+        self.assertEqual(recovered['remote_status'], 'complete')
+        self.assertEqual(len(gh.created), 1)
+        self.assertEqual(recovered['parking_issue']['state'], 'recovered')
+
+    def test_uncertain_parking_issue_without_marker_is_not_retried(self):
+        gh = FakeGithubCli()
+        gh.fail_before_create = True
+        first = self.run_script(create_parking_issue=True, gh_client=gh)
+        operation_id = first['operation']['id']
+        self.assertEqual(first['remote_status'], 'incomplete')
+        self.assertEqual(gh.created, [])
+
+        recovered = self.run_script(create_parking_issue=True, gh_client=gh,
+                                    recover_operation=operation_id)
+        self.assertEqual(recovered['remote_status'], 'incomplete')
+        self.assertIn('no matching marker', recovered['operation_error'])
+        self.assertEqual(gh.created, [])
 
     def test_unavailable_gh_reports_the_terminal_fallback(self):
         gh = FakeGithubCli(available=False)
