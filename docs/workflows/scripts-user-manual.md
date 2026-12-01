@@ -242,6 +242,27 @@ Het script opent of bewerkt geen GitHub-issues; YAML, playlist en stdout-rapport
 het product. De beslissing `candidate` → `recommended` blijft bij de curator via de
 bestaande workflow.
 
+Een apply valideert de optiecombinaties vóór catalogue- of bestandstoegang, haalt
+de benodigde TIDAL/GitHub-credentials op vóór lokale wijzigingen, en bouwt de
+YAML-wijzigingen eerst in een tijdelijke datakopie. Nieuwe validatiefouten
+blokkeren de commit. De uiteindelijke lokale installatie gebruikt dezelfde
+`.curator.lock` als andere curator-writers en controleert dat de invoersnapshot
+niet is veranderd.
+
+Runs met externe writes (playlist, GitHub-comment of parkeerissue) bewaren een
+operatiejournaal in
+`reports/earmarked-registration/<operation-id>.json`. De lokale bestanden worden
+vóór de externe writes vastgelegd; TIDAL-mutaties gebruiken vaste
+idempotency keys. GitHub-mutaties krijgen een verborgen operatie-marker, zodat
+een onzekere uitkomst eerst op GitHub kan worden teruggevonden. Bij een
+onvolledige run: inspecteer het journaal en de betrokken TIDAL-playlist/GitHub-
+issue of -comment, en hervat daarna met exact dezelfde argumenten plus
+`--recover-operation <operation-id>`. Hervatten wordt geweigerd als de
+geregistreerde lokale bestanden of het berekende plan niet meer overeenkomen.
+Een onbekende GitHub-uitkomst zonder teruggevonden marker wordt niet blind
+opnieuw aangemaakt; onderzoek die handmatig en herstel alleen nadat de
+uitkomst duidelijk is.
+
 ```bash
 # Preview: volledig voorgestelde YAML-rapport en playlistplan, schrijft niets
 .venv/bin/python scripts/register_earmarked_recording.py "https://tidal.com/browse/album/<id>" --dry-run
@@ -262,6 +283,11 @@ bestaande workflow.
 # kandidaten. Daarna beslis je per werk via ./curator <nr> <keuze> --work <werk-id>.
 .venv/bin/python scripts/register_earmarked_recording.py "https://tidal.com/browse/album/<id>" \
   --issue <nr> --whole-recording --update-existing
+
+# Een onvolledige externe operatie expliciet hervatten; gebruik dezelfde
+# album-/issue-/werkopties als de oorspronkelijke run.
+.venv/bin/python scripts/register_earmarked_recording.py "https://tidal.com/browse/album/<id>" \
+  --issue <nr> --work <work-id> --update-existing --recover-operation <operation-id>
 ```
 
 Geaccepteerde URL-vormen (fail-closed op alles anders): `https://tidal.com/browse/album/<id>`,
@@ -280,6 +306,9 @@ Geaccepteerde URL-vormen (fail-closed op alles anders): `https://tidal.com/brows
 | `--issue NR` | Issue-nummer van het curator-vergelijkingsissue: noemt de playlist `Curator <datum> Issue #<nr>` en maakt haar alleen aan voor het werk van `--work`. `--issue` en `--work` worden samen gegeven; zonder beiden wordt geen playlist aangemaakt |
 | `--work WORK_ID` | Canoniek work-ID dat aan het issue gebonden is; de vergelijkingsplaylist wordt alleen voor dit werk aangemaakt. Faalt expliciet als dat werk op dit album geen kandidaat met bestaande TIDAL-verankerende aanbeveling is |
 | `--whole-recording` | Alleen met `--issue` (route A, #450): bindt élk vergelijkbaar werk aan het issue en plant één gecombineerde vergelijkingsplaylist (alle huidige aanbevelingen in albumvolgorde, dan alle kandidaten). Faalt fail-closed op de hele run als één ankeruitbreiding mislukt. Niet te combineren met `--work` |
+| `--comment` | Post het rapport als bookkeeping-commentaar op `--issue`; vereist `--issue`. Als `gh` ontbreekt, blijft het terminalrapport de fallback |
+| `--create-parking-issue` | Maakt na een duplicate-check op het album-URL een GitHub-issue voor onbekende tracks; niet combineren met `--dry-run`. Een mislukte duplicate-check blokkeert aanmaak |
+| `--recover-operation ID` | Hervat uitsluitend een bestaande onvolledige operatie na handmatige inspectie van het journaal en de externe bestemming; `ID` is de 32-tekens operation-ID uit het rapport. Een gewone rerun van een onvolledige operatie is geblokkeerd |
 | `--work WORK_ID` (curator CLI) | Bij een whole-recording-issue verplicht per beslissing: `./curator <nr> <keuze> --work <werk-id> --apply` schrijft een per-werkbesluitrecord `reports/curator-decisions/issue-<nr>-<werk-id>.json`; meerdere gebonden kandidaten zonder `--work` failen fail-closed |
 
 Standaard print het script bij niet-toegeschreven docs-aanbevelingsregels alleen

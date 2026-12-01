@@ -45,15 +45,22 @@ comparison playlist until the curator marks the chosen performance.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+from datetime import datetime, timezone
+import hashlib
 import json
+import os
 import re
+import shutil
 import sys
+import tempfile
 import time
 import unicodedata
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import NAMESPACE_URL, uuid5
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
@@ -907,6 +914,180 @@ def build_work_proposals(matches, persons, album, suggest_client):
     return proposals
 
 
+def validate_run_options(url, *, recording_id, issue, work, whole_recording,
+                         comment, recover_operation):
+    """Reject invalid combinations before catalogue calls or local side effects."""
+    album_id(url)
+    require(recording_id is None or
+            (isinstance(recording_id, str)
+             and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,255}', recording_id)),
+            '--recording-id must be a lowercase slug containing only letters, numbers, and hyphens')
+    require(issue is None or (type(issue) is int and issue > 0),
+            'Issue number must be a positive integer')
+    require(work is None or (isinstance(work, str) and work.strip()),
+            '--work must be a non-empty canonical Work ID')
+    require(work is None or issue is not None,
+            '--work is only meaningful together with --issue: the issue number names '
+            'the comparison playlist, the work ID binds it to this issue')
+    require(not whole_recording or issue is not None,
+            '--whole-recording is only meaningful together with --issue (route A, #450)')
+    require(not (whole_recording and work is not None),
+            '--whole-recording and --work cannot be combined: route A (#450) binds '
+            'every comparison-eligible work to the issue')
+    require(not comment or issue is not None, '--comment requires --issue')
+    require(recover_operation is None or
+            (isinstance(recover_operation, str)
+             and re.fullmatch(r'[0-9a-f]{32}', recover_operation)),
+            '--recover-operation must be a 32-character operation ID')
+
+
+def proposed_work_rows(proposals):
+    """Return proposal records in the shape used by canonical Work matching."""
+    rows = []
+    for proposal in proposals:
+        catalogue = proposal.get('catalogue')
+        rows.append({
+            'id': proposal['work_id'],
+            'title': proposal['title'],
+            'aliases': [],
+            'composer_id': proposal['composer_id'],
+            'catalogue_values': ([str(value) for value in catalogue.values()
+                                 if value is not None]
+                                if isinstance(catalogue, dict) else []),
+        })
+    return rows
+
+
+def validation_error_counts(report):
+    return Counter((finding.rule_id, finding.file, finding.message,
+                    finding.entity_type, finding.entity_id, finding.field)
+                   for finding in report.findings if finding.severity == 'error')
+
+
+def stage_registration_changes(root, proposals, recording, update_existing, persons,
+                               canonical_work_ids):
+    """Build and validate all local output in a temporary data tree."""
+    from classical_music.validation.validator import DataValidator
+
+    root = Path(root)
+    with tempfile.TemporaryDirectory(prefix='earmarked-registration-') as temporary:
+        stage_root = Path(temporary) / 'repository'
+        original_recording_path = recording_path(root, recording)
+        existing_recording = (
+            read_yaml(original_recording_path)
+            if update_existing and original_recording_path.exists() else None)
+        shutil.copytree(root / 'data', stage_root / 'data')
+        if proposals:
+            validate_work_proposals(stage_root, proposals, persons)
+            for proposal in proposals:
+                write_work_group(stage_root, proposal)
+                write_work(stage_root, proposal)
+        if recording['works']:
+            staged_recording_path = write_recording(
+                stage_root, recording, update_existing=update_existing,
+                existing_document=existing_recording)
+            staged_recording = read_yaml(staged_recording_path)
+            require(isinstance(staged_recording, dict)
+                    and staged_recording.get('id') == recording['id']
+                    and staged_recording.get('links', {}).get('tidal', {}).get('url')
+                    == recording['links']['tidal']['url'],
+                    'Staged recording failed identity and TIDAL-link validation')
+            require(all(entry.get('work_id') in canonical_work_ids
+                        for entry in staged_recording.get('works', [])),
+                    'Staged recording references a Work that is not canonical')
+
+        baseline = validation_error_counts(DataValidator(root).run())
+        staged = DataValidator(stage_root).run()
+        staged_counts = validation_error_counts(staged)
+        added_errors = staged_counts - baseline
+        require(not added_errors,
+                'Staged canonical data failed validation: '
+                + '; '.join(f'{rule} {file}: {message}'
+                            for rule, file, message, *_ in list(added_errors)[:5]))
+
+        changes, expected = {}, {}
+        relative_paths = {
+            path.relative_to(stage_root).as_posix()
+            for path in (stage_root / 'data').rglob('*') if path.is_file()
+        } | {
+            path.relative_to(root).as_posix()
+            for path in (root / 'data').rglob('*') if path.is_file()
+        }
+        for relative in sorted(relative_paths):
+            staged_path, original_path = stage_root / relative, root / relative
+            staged_bytes = staged_path.read_bytes() if staged_path.exists() else None
+            original_bytes = original_path.read_bytes() if original_path.exists() else None
+            if staged_bytes != original_bytes:
+                changes[relative] = staged_bytes
+                expected[relative] = original_bytes
+        return changes, expected
+
+
+def registration_operation_id(album_identifier, recording, plans, *, issue, whole,
+                              comment_requested, parking_requested):
+    """Stable identity for the same album/issue mutation, independent of date."""
+    identity = {
+        'album_id': album_identifier,
+        'recording_id': recording['id'],
+        'issue': issue,
+        'whole_recording': whole,
+        'playlist_plans': [{
+            'work_id': plan['work_id'],
+            'work_ids': plan.get('work_ids'),
+            'current_track_ids': plan['current_track_ids'],
+            'candidate_track_ids': plan['candidate_track_ids'],
+        } for plan in plans],
+        'comment': comment_requested,
+        'parking_issue': parking_requested,
+    }
+    encoded = json.dumps(identity, sort_keys=True, ensure_ascii=False).encode('utf-8')
+    return hashlib.sha256(encoded).hexdigest()[:32]
+
+
+def registration_plan_hash(recording, proposals, plans, *, issue, whole,
+                           canonize, update_existing, comment_requested,
+                           parking_requested):
+    stable_recording = json.loads(json.dumps(recording))
+    stable_recording.get('links', {}).get('tidal', {}).pop('last_checked', None)
+    plan = {
+        'recording': stable_recording,
+        'proposals': [{key: value for key, value in proposal.items() if key != 'evidence'}
+                      for proposal in proposals],
+        'playlist_plans': [{key: value for key, value in plan.items() if key != 'name'}
+                           for plan in plans],
+        'issue': issue,
+        'whole_recording': whole,
+        'canonize': canonize,
+        'update_existing': update_existing,
+        'comment': comment_requested,
+        'parking_issue': parking_requested,
+    }
+    encoded = json.dumps(plan, sort_keys=True, ensure_ascii=False).encode('utf-8')
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def save_registration_journal(path, journal):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(json.dumps(journal, indent=2, sort_keys=True,
+                                    ensure_ascii=False).encode('utf-8'))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def registration_journal_bytes(journal):
+    return json.dumps(journal, indent=2, sort_keys=True,
+                      ensure_ascii=False).encode('utf-8')
+
+
 def work_group_document(proposal):
     """A new canonized Work starts in its own group; no family is inferred."""
     document = {'id': proposal['work_group_id'],
@@ -1381,18 +1562,96 @@ def provision_playlist(client, plan):
     return f'https://tidal.com/playlist/{pid}'
 
 
+def provision_playlist_journaled(client, plan, operation, operation_id, operation_key,
+                                 checkpoint, *, recover=False):
+    """Create or resume a playlist using durable state and stable idempotency keys."""
+    expected = list(dict.fromkeys(plan['current_track_ids'] + plan['candidate_track_ids']))
+    key = lambda action: str(uuid5(
+        NAMESPACE_URL, f'{operation_id}/{operation_key}/{action}'))
+    create_body = {'data': {'type': 'playlists', 'attributes': {
+        'name': plan['name'], 'description': plan['description'],
+        'accessType': 'UNLISTED'}}}
+
+    phase = operation['phase']
+    if phase == 'prepared' or (phase == 'creating' and recover):
+        operation.update(phase='creating')
+        checkpoint()
+        created = client.request('/playlists', 'POST', create_body,
+                                 idempotency_key=key('create'))
+        pid = created.get('data', {}).get('id')
+        require(re.fullmatch(r'[0-9a-f-]{36}', str(pid)),
+                'Invalid playlist ID returned by create')
+        operation.update(phase='created', playlist_id=pid, offset=0)
+        checkpoint()
+    elif phase == 'creating':
+        raise ValueError('Playlist creation outcome is uncertain; rerun with '
+                         f'--recover-operation {operation_id} to replay the same '
+                         'TIDAL idempotency key')
+
+    require(operation.get('phase') in ('created', 'adding', 'verified'),
+            'Invalid playlist journal state; inspect the operation journal')
+    pid = operation.get('playlist_id')
+    require(isinstance(pid, str) and re.fullmatch(r'[0-9a-f-]{36}', pid),
+            'Playlist journal has no valid playlist ID')
+
+    def snapshot_ids():
+        snapshot = client.snapshot(pid)
+        resource = snapshot['playlist']
+        attributes = resource.get('attributes', {})
+        require(str(resource.get('id')) == pid and attributes.get('name') == plan['name']
+                and attributes.get('description') == plan['description'],
+                'Playlist identity/plan marker mismatch; inspect it in TIDAL')
+        return [str(item['id']) for item in snapshot['items']]
+
+    live = snapshot_ids()
+    offset = operation.get('offset', 0)
+    require(isinstance(offset, int) and 0 <= offset <= len(expected),
+            'Invalid playlist journal offset')
+    if operation['phase'] == 'adding':
+        end = min(offset + BATCH_SIZE, len(expected))
+        if live == expected[:end]:
+            offset = end
+            operation.update(phase='created', offset=offset)
+            checkpoint()
+        elif live != expected[:offset]:
+            raise ValueError('Playlist append outcome is uncertain or incomplete; inspect '
+                             'the playlist before recovering')
+
+    require(live == expected[:offset],
+            'Playlist differs from the journaled plan; refusing to append')
+    while offset < len(expected):
+        end = min(offset + BATCH_SIZE, len(expected))
+        operation.update(phase='adding', offset=offset)
+        checkpoint()
+        client.request(f'/playlists/{pid}/relationships/items', 'POST', {
+            'data': [{'type': 'tracks', 'id': tid} for tid in expected[offset:end]],
+            'meta': {'onDuplicates': 'ADD'}},
+            idempotency_key=key(f'append-{offset}'))
+        live = snapshot_ids()
+        require(live == expected[:end],
+                'Playlist append verification failed; inspect it before recovering')
+        offset = end
+        operation.update(phase='created', offset=offset)
+        checkpoint()
+
+    require(live == expected, 'Comparison playlist does not match the plan; inspect it in TIDAL')
+    operation.update(phase='verified')
+    checkpoint()
+    return f'https://tidal.com/playlist/{pid}'
+
+
 def recording_path(root, recording):
     return Path(root) / 'data/recordings' / (recording['id'] + '.yml')
 
 
-def write_recording(root, recording, *, update_existing=False):
+def write_recording(root, recording, *, update_existing=False, existing_document=None):
     path = recording_path(root, recording)
     if path.exists() and not update_existing:
         raise ValueError(f'Recording ID already exists: {path.name}; use --update-existing to extend it, '
                          'or pass --recording-id with a new unique slug')
     document = {key: value for key, value in recording.items() if value is not None}
     if path.exists() and update_existing:
-        existing = read_yaml(path)
+        existing = existing_document if existing_document is not None else read_yaml(path)
         if not isinstance(existing, dict):
             raise ValueError(f'Existing recording file is not a mapping: {path.name}')
         if (existing.get('links', {}).get('tidal', {}).get('url')
@@ -1491,6 +1750,17 @@ class GithubCli:
         import shutil
         return shutil.which('gh') is not None
 
+    def authenticated(self):
+        self._run(['auth', 'status'])
+        return True
+
+    def issue_exists(self, number):
+        completed = self._run(['issue', 'view', str(number), '--json', 'number'])
+        try:
+            return json.loads(completed.stdout or '{}').get('number') == number
+        except ValueError:
+            raise ValueError('gh issue view returned invalid JSON') from None
+
     def _run(self, args):
         import subprocess
         completed = subprocess.run(['gh', *args], cwd=self.root,
@@ -1510,6 +1780,21 @@ class GithubCli:
             return json.loads(completed.stdout or '[]')
         except ValueError:
             raise ValueError('gh issue list returned invalid JSON') from None
+
+    def find_issues(self, query):
+        completed = self._run(['issue', 'list', '--state', 'all',
+                               '--search', query, '--json', 'number,title,url'])
+        try:
+            return json.loads(completed.stdout or '[]')
+        except ValueError:
+            raise ValueError('gh issue list returned invalid JSON') from None
+
+    def issue_comments(self, number):
+        completed = self._run(['issue', 'view', str(number), '--json', 'comments'])
+        try:
+            return json.loads(completed.stdout or '{}').get('comments', [])
+        except ValueError:
+            raise ValueError('gh issue view returned invalid JSON') from None
 
     def create_issue(self, title, body):
         return self._gh_file(['issue', 'create', '--title', title], body)
@@ -1643,14 +1928,150 @@ def render_issue_comment(result):
     return chr(10).join(lines)
 
 
+def journal_marker(operation_id, action):
+    return f'<!-- earmarked-registration:{operation_id}:{action} -->'
+
+
+def marked_external_body(body, operation_id, action):
+    return body.rstrip() + '\n\n' + journal_marker(operation_id, action)
+
+
+def execute_registration_external_operations(journal_path, journal, operation_id, plans,
+                                             user_client, gh, report, album, *,
+                                             comment_requested, parking_requested,
+                                             parking_duplicate=None, recover=False):
+    """Run journaled external writes; stop at the first incomplete operation."""
+    def checkpoint():
+        journal['updated_at'] = datetime.now(timezone.utc).isoformat()
+        save_registration_journal(journal_path, journal)
+
+    created = []
+    for index, plan in enumerate(plans):
+        operation = journal['playlists'][index]
+        operation_key = f'playlist-{index}'
+        try:
+            url = provision_playlist_journaled(
+                user_client, plan, operation, operation_id, operation_key, checkpoint,
+                recover=recover)
+            created.append({'work_id': plan['work_id'], 'url': url})
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            operation['error'] = str(exc)
+            journal.update(status='incomplete', error=str(exc))
+            checkpoint()
+            return created, None, None, str(exc)
+
+    created_by_work = {row['work_id']: row['url'] for row in created}
+    for entry in report.get('playlist_plans', []):
+        entry['playlist_url'] = created_by_work.get(entry['work_id'])
+
+    parking = None
+    parking_operation = journal.get('parking_issue')
+    if parking_duplicate and not (
+            recover and parking_operation
+            and parking_operation.get('phase') in ('creating', 'uncertain')):
+        parking = {'url': parking_duplicate.get('url'), 'state': 'existing',
+                   'issue': parking_duplicate}
+        if parking_operation:
+            parking_operation.update(phase='existing', url=parking['url'])
+            checkpoint()
+    elif parking_requested and parking_operation:
+        marker = journal_marker(operation_id, 'parking-issue')
+        try:
+            if parking_operation['phase'] in ('creating', 'uncertain'):
+                require(recover,
+                        'Parking issue creation outcome is uncertain; recover explicitly '
+                        'with --recover-operation ' + operation_id)
+                found = [issue for issue in gh.find_issues(operation_id)
+                         if marker in issue.get('body', '')]
+                require(len(found) <= 1,
+                        'Multiple parking issues contain this operation marker; reconcile manually')
+                require(found,
+                        'Parking issue creation outcome is uncertain and no matching marker '
+                        'was found. Inspect GitHub; do not retry create blindly.')
+                parking = {'url': found[0].get('url'), 'state': 'recovered',
+                           'issue': found[0]}
+                parking_operation.update(phase='created', recovered=True,
+                                         url=parking['url'])
+                checkpoint()
+            else:
+                body = parking_operation.get('body')
+                if body is None:
+                    body = marked_external_body(
+                        render_parking_issue_body(report), operation_id, 'parking-issue')
+                    parking_operation['body'] = body
+                parking_operation.update(phase='creating')
+                checkpoint()
+                url = gh.create_issue(parking_issue_title(album), body)
+                parking = {'url': url, 'state': 'created'}
+                parking_operation.update(phase='created', url=url)
+                checkpoint()
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            parking_operation['error'] = str(exc)
+            journal.update(status='incomplete', error=str(exc))
+            checkpoint()
+            return created, parking, None, str(exc)
+
+    comment_url = None
+    comment_operation = journal.get('issue_comment')
+    if comment_requested and comment_operation:
+        marker = journal_marker(operation_id, 'issue-comment')
+        try:
+            if comment_operation['phase'] in ('posting', 'uncertain'):
+                require(recover,
+                        'Issue comment outcome is uncertain; recover explicitly with '
+                        '--recover-operation ' + operation_id)
+                found = [comment for comment in gh.issue_comments(report['issue'])
+                         if marker in comment.get('body', '')]
+                require(len(found) <= 1,
+                        'Multiple issue comments contain this operation marker; reconcile manually')
+                require(found,
+                        'Issue comment outcome is uncertain and no matching marker was found. '
+                        'Inspect GitHub; do not post another comment blindly.')
+                comment_url = found[0].get('url')
+                comment_operation.update(phase='posted', url=comment_url)
+                checkpoint()
+            else:
+                body = comment_operation.get('body')
+                if body is None:
+                    body = marked_external_body(
+                        render_issue_comment({'report': report, 'parking_issue': parking}),
+                        operation_id, 'issue-comment')
+                    comment_operation['body'] = body
+                comment_operation.update(phase='posting')
+                checkpoint()
+                comment_url = gh.comment_issue(report['issue'], body)
+                comment_operation.update(phase='posted', url=comment_url)
+                checkpoint()
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            comment_operation['error'] = str(exc)
+            journal.update(status='incomplete', error=str(exc))
+            checkpoint()
+            return created, parking, comment_url, str(exc)
+
+    journal.update(status='complete', error=None,
+                   completed_at=datetime.now(timezone.utc).isoformat())
+    checkpoint()
+    return created, parking, comment_url, None
+
+
 def run(root, url, *, dry_run=False, recording_id=None, update_existing=False,
         read_client=None, user_client_factory=None, today=None, suggest_client=None,
         canonize=False, issue=None, work=None, whole_recording=False, catalog_factory=None,
-        comment=False, create_parking_issue=False, gh_client=None, selector=None):
+        comment=False, create_parking_issue=False, gh_client=None, selector=None,
+        recover_operation=None):
     from datetime import date
+    validate_run_options(
+        url, recording_id=recording_id, issue=issue, work=work,
+        whole_recording=whole_recording, comment=comment,
+        recover_operation=recover_operation)
     today = today or date.today().isoformat()
     identifier = album_id(url)
     root = Path(root)
+    if dry_run:
+        baseline = None
+    else:
+        from classical_music.curator import input_snapshot
+        baseline = input_snapshot(root)
     works, persons, performers = load_works(root), load_persons(root), load_performers(root)
     require(works and persons, 'Canonical data is missing or empty; refusing to guess')
     client = read_client or CatalogClient(access_token(), identifier)
@@ -1669,17 +2090,7 @@ def run(root, url, *, dry_run=False, recording_id=None, update_existing=False,
         suggest = suggest_client if suggest_client is not None else SuggestionClient()
         proposals = build_work_proposals(matches, persons, album, suggest)
         if canonize and not dry_run and proposals:
-            validate_work_proposals(root, proposals, persons)
-            for proposal in proposals:
-                group_path = write_work_group(root, proposal)
-                try:
-                    work_path = write_work(root, proposal)
-                except (OSError, ValueError):
-                    group_path.unlink(missing_ok=True)
-                    raise
-                canonized_groups.append(str(group_path.relative_to(root)))
-                canonized.append(str(work_path.relative_to(root)))
-            works = load_works(root)
+            works = works + proposed_work_rows(proposals)
             matches = match_works(tracks, works, persons, album['artists'], album.get('title', ''))
             recording, unmatched_tracks = build_recording(
                 root, album, matches, roles, unmatched_artists, today, recording_id)
@@ -1692,16 +2103,6 @@ def run(root, url, *, dry_run=False, recording_id=None, update_existing=False,
                             'remaining tracks.' if canonize else '')
                          + (' Use --create-parking-issue to open a separate issue for the '
                             'non-canonical tracks instead.' if parking_details else ''))
-    if issue is not None:
-        require(isinstance(issue, int) and issue > 0, 'Issue number must be positive')
-    require(work is None or issue is not None,
-            '--work is only meaningful together with --issue: the issue number names '
-            'the comparison playlist, the work ID binds it to this issue')
-    require(not (whole_recording and issue is None),
-            '--whole-recording is only meaningful together with --issue (route A, #450)')
-    require(not (whole_recording and work is not None),
-            '--whole-recording and --work cannot be combined: route A (#450) binds '
-            'every comparison-eligible work to the issue')
     recommendations, unattributed, breakdown = existing_recommendations(root, works)
     resolution = None
     whole = False
@@ -1813,54 +2214,299 @@ def run(root, url, *, dry_run=False, recording_id=None, update_existing=False,
                                   'see the proposed work definitions above (advisory). Apply with '
                                   '--canonize to canonize them as part of the registration and '
                                   're-run.')
+        output['local_status'] = 'preview'
+        output['remote_status'] = 'not_started'
         return output
-    written = (write_recording(root, recording, update_existing=update_existing)
-               if recording['works'] else None)
-    created = []
+
+    user_client = None
     if plans and issue is not None:
         factory = user_client_factory or (lambda: UserClient(user_access_token()))
         user_client = factory()
-        for plan in plans:
-            created.append({'work_id': plan['work_id'], 'url': provision_playlist(user_client, plan)})
-    output['written'] = (str(written.relative_to(root)) if written is not None else None)
-    output['playlists'] = created
+
+    parking_requested = bool(create_parking_issue and parking_details)
+    comment_requested = bool(comment and issue is not None)
+    gh = None
+    gh_available = False
+    parking_duplicate = None
+    parking_preflight_error = None
+    if parking_requested or comment_requested:
+        gh = gh_client or GithubCli(root)
+        gh_available = gh.available()
+        if gh_available:
+            authenticated = getattr(gh, 'authenticated', None)
+            if authenticated is not None:
+                authenticated()
+            if comment_requested:
+                issue_exists = getattr(gh, 'issue_exists', None)
+                require(issue_exists is None or issue_exists(issue),
+                        f'GitHub issue #{issue} could not be verified before local writes')
+            if parking_requested:
+                try:
+                    duplicates = gh.find_open_issues(f'"{album_url(identifier)}"')
+                    parking_duplicate = duplicates[0] if duplicates else None
+                except ValueError as exc:
+                    parking_preflight_error = str(exc)
+
+    journaled_parking = (parking_requested and gh_available
+                         and parking_preflight_error is None)
+    journaled_comment = comment_requested and gh_available
+    external_requested = bool((plans and issue is not None)
+                              or journaled_parking or journaled_comment)
+    operation_id = None
+    journal_path = None
+    journal = None
+    plan_hash = None
+    if external_requested:
+        operation_id = registration_operation_id(
+            identifier, recording, plans, issue=issue, whole=whole,
+            comment_requested=journaled_comment,
+            parking_requested=journaled_parking)
+        plan_hash = registration_plan_hash(
+            recording, proposals, plans, issue=issue, whole=whole,
+            canonize=canonize, update_existing=update_existing,
+            comment_requested=journaled_comment,
+            parking_requested=journaled_parking)
+        journal_path = root / 'reports/earmarked-registration' / (operation_id + '.json')
+        journal_relative = journal_path.relative_to(root).as_posix()
+        if recover_operation is not None:
+            require(recover_operation == operation_id,
+                    f'--recover-operation does not match this registration; expected {operation_id}')
+        if journal_path.exists():
+            journal = json.loads(journal_path.read_text(encoding='utf-8'))
+            require(isinstance(journal, dict),
+                    'Registration journal is not a JSON object; inspect it manually')
+            require(journal.get('operation_id') == operation_id,
+                    'Registration journal ID does not match its file; inspect it manually')
+            saved_plans = journal.get('plans')
+            saved_proposals = journal.get('proposals', proposals)
+            require(isinstance(saved_plans, list) and isinstance(saved_proposals, list),
+                    'Registration journal has invalid plan metadata; inspect it manually')
+            current_plan_rows = [{key: value for key, value in plan.items() if key != 'name'}
+                                 for plan in plans]
+            saved_plan_rows = [{key: value for key, value in plan.items() if key != 'name'}
+                               for plan in saved_plans]
+            require(current_plan_rows == saved_plan_rows,
+                    'Registration playlist plan changed since its journal was created; inspect '
+                    'the journal before continuing')
+            plan_hash = registration_plan_hash(
+                recording, saved_proposals, saved_plans, issue=issue, whole=whole,
+                canonize=canonize, update_existing=update_existing,
+                comment_requested=journaled_comment,
+                parking_requested=journaled_parking)
+            require(journal.get('plan_sha256') == plan_hash,
+                    'Registration plan changed since its journal was created; inspect the journal '
+                    'before starting another operation')
+            require(journal.get('status') in ('local_committed', 'incomplete', 'complete'),
+                    'Registration journal has an unsupported status; inspect it manually')
+            local_files = journal.get('local_files')
+            require(isinstance(local_files, dict),
+                    'Registration journal has invalid local-file metadata; inspect it manually')
+            for relative, expected_hash in local_files.items():
+                relative_path = Path(relative)
+                require(not relative_path.is_absolute()
+                        and relative_path.parts[:1] == ('data',)
+                        and '..' not in relative_path.parts
+                        and isinstance(expected_hash, str)
+                        and re.fullmatch(r'[0-9a-f]{64}', expected_hash),
+                        'Registration journal contains invalid local-file metadata; inspect it manually')
+                local_path = root / relative_path
+                require(local_path.is_file()
+                        and hashlib.sha256(local_path.read_bytes()).hexdigest() == expected_hash,
+                        f'Local output {relative} differs from its journal; reconcile it manually')
+            plans = saved_plans
+            proposals = saved_proposals
+            report['proposed_works'] = proposals
+            for entry, saved_plan in zip(report['playlist_plans'], plans):
+                entry['name'] = saved_plan.get('name')
+                entry['description'] = saved_plan.get('description')
+            if journal.get('status') == 'complete':
+                if canonize:
+                    report['canonized_works'] = [
+                        f'data/works/{proposal["work_id"]}.yaml'
+                        for proposal in proposals]
+                    report['canonized_work_groups'] = [
+                        f'data/work-groups/{proposal["work_group_id"]}.yaml'
+                        for proposal in proposals]
+                output['written'] = ('data/recordings/' + recording['id'] + '.yml'
+                                     if recording['works'] else None)
+                output['playlists'] = [
+                    {'work_id': plan['work_id'],
+                     'url': 'https://tidal.com/playlist/' + operation['playlist_id']}
+                    for plan, operation in zip(plans, journal.get('playlists', []))
+                    if operation.get('phase') == 'verified' and operation.get('playlist_id')]
+                for entry in report['playlist_plans']:
+                    entry['playlist_url'] = next(
+                        (row['url'] for row in output['playlists']
+                         if row['work_id'] == entry['work_id']), None)
+                parking_state = journal.get('parking_issue') or {}
+                output['parking_issue'] = (
+                    {'url': parking_state.get('url'), 'state': parking_state.get('phase')}
+                    if parking_state else
+                    ({'url': parking_duplicate.get('url'), 'state': 'existing',
+                      'issue': parking_duplicate} if parking_duplicate else None))
+                comment_state = journal.get('issue_comment') or {}
+                output['comment_url'] = comment_state.get('url')
+                output['comment_notice'] = None
+                output['operation'] = {
+                    'id': operation_id, 'journal': journal_relative, 'status': 'complete'}
+                output['local_status'] = 'already_committed'
+                output['remote_status'] = 'complete'
+                return output
+            require(recover_operation == operation_id,
+                    'An incomplete registration journal already exists. Inspect it and resume '
+                    f'with --recover-operation {operation_id}; do not rerun its external writes.')
+        else:
+            require(recover_operation is None,
+                    f'No registration journal exists for operation {recover_operation}')
+
+    if not external_requested:
+        require(recover_operation is None,
+                '--recover-operation does not match a pending external registration')
+
+    if journal is None and external_requested:
+        journal = {
+            'schema_version': 1,
+            'operation_id': operation_id,
+            'plan_sha256': plan_hash,
+            'status': 'prepared',
+            'album_id': identifier,
+            'recording_id': recording['id'],
+            'created_at': datetime.now(timezone.utc).isoformat(),
+            'plans': plans,
+            'proposals': proposals,
+            'local_files': {},
+            'playlists': [{'phase': 'prepared', 'offset': 0}
+                          for _ in plans] if issue is not None else [],
+            'parking_issue': {'phase': 'prepared'} if journaled_parking else None,
+            'issue_comment': {'phase': 'prepared'} if journaled_comment else None,
+        }
+
+    already_journaled = bool(journal_path and journal_path.exists())
+    if already_journaled:
+        local_status = 'already_committed'
+    else:
+        from classical_music.curator import input_snapshot, install_changes
+        from classical_music.curator_batch import writer_lock
+
+        with writer_lock(root):
+            require(input_snapshot(root) == baseline,
+                    'Repository inputs changed while registration was being planned; rerun.')
+            changes, expected = stage_registration_changes(
+                root, proposals if canonize and not dry_run else [],
+                recording, update_existing, persons,
+                {work['id'] for work in works})
+            if journal is not None:
+                journal['status'] = 'local_committed'
+                journal['local_files'] = {
+                    relative: hashlib.sha256(content).hexdigest()
+                    for relative, content in changes.items() if content is not None}
+                changes[journal_relative] = registration_journal_bytes(journal)
+                expected[journal_relative] = None
+            require(input_snapshot(root) == baseline,
+                    'Repository inputs changed while local output was being staged; rerun.')
+            install_changes(root, changes, expected)
+        local_status = 'committed' if changes else 'unchanged'
+        canonized = [
+            f'data/works/{proposal["work_id"]}.yaml'
+            for proposal in (proposals if canonize else [])
+        ]
+        canonized_groups = [
+            f'data/work-groups/{proposal["work_group_id"]}.yaml'
+            for proposal in (proposals if canonize else [])
+        ]
+        report['canonized_works'] = canonized
+        report['canonized_work_groups'] = canonized_groups
+
+    output['written'] = ('data/recordings/' + recording['id'] + '.yml'
+                         if recording['works'] else None)
+    output['local_status'] = local_status
+    output['playlists'] = []
     if plans and issue is None:
         report['playlist_notice'] = ('Comparison playlist(s) planned but not created: re-run with '
                                      '--issue <nr> --work <work-id> to create the playlist for one issue')
-    for entry in output['report']['playlist_plans']:
-        if created:
-            entry['playlist_url'] = next(p['url'] for p in created if p['work_id'] == entry['work_id'])
-        else:
-            entry['playlist_url'] = None
-    parking = None
-    if create_parking_issue and parking_details:
-        gh = gh_client or GithubCli(root)
-        if not gh.available():
-            parking = {'url': None, 'state': 'unavailable'}
-        else:
-            try:
-                duplicates = gh.find_open_issues(f'"{album_url(identifier)}"')
-                if duplicates:
-                    parking = {'url': None, 'state': 'existing', 'issue': duplicates[0]}
-                else:
-                    parking = {'url': gh.create_issue(parking_issue_title(album),
-                                                     render_parking_issue_body(report)),
-                              'state': 'created'}
-            except (ValueError, OSError) as exc:
-                parking = {'url': None, 'state': 'failed', 'error': str(exc)}
+    for entry in report['playlist_plans']:
+        entry['playlist_url'] = None
+    parking = ({'url': None, 'state': 'unavailable'}
+               if parking_requested and not gh_available else None)
+    if parking_preflight_error:
+        parking = {'url': None, 'state': 'failed',
+                   'error': parking_preflight_error}
+    if parking_duplicate:
+        parking = {'url': parking_duplicate.get('url'), 'state': 'existing',
+                   'issue': parking_duplicate}
+    comment_notice = ('gh unavailable: issue comment not posted; the terminal '
+                      'report above is the fallback.'
+                      if comment_requested and not gh_available else None)
+    comment_url = None
+    operation_error = None
+    if journal is not None:
+        if already_journaled and canonize:
+            report['canonized_works'] = [
+                f'data/works/{proposal["work_id"]}.yaml' for proposal in proposals]
+            report['canonized_work_groups'] = [
+                f'data/work-groups/{proposal["work_group_id"]}.yaml'
+                for proposal in proposals]
+        from classical_music.curator_batch import writer_lock
+
+        with writer_lock(root):
+            journal = json.loads(journal_path.read_text(encoding='utf-8'))
+            require(isinstance(journal, dict)
+                    and journal.get('operation_id') == operation_id
+                    and journal.get('plan_sha256') == plan_hash,
+                    'Registration journal changed while waiting for the writer lock; '
+                    'inspect it manually')
+            if journal.get('status') != 'complete':
+                (output['playlists'], completed_parking,
+                 comment_url, operation_error) = \
+                    execute_registration_external_operations(
+                        journal_path, journal, operation_id, plans, user_client, gh,
+                        report, album, comment_requested=journaled_comment,
+                        parking_requested=journaled_parking,
+                        parking_duplicate=parking_duplicate,
+                        recover=recover_operation == operation_id)
+                if completed_parking is not None:
+                    parking = completed_parking
+        if journal.get('status') == 'complete' and operation_error is None:
+            output['playlists'] = [
+                {'work_id': plan['work_id'],
+                 'url': 'https://tidal.com/playlist/' + operation['playlist_id']}
+                for plan, operation in zip(plans, journal.get('playlists', []))
+                if operation.get('phase') == 'verified' and operation.get('playlist_id')]
+            for entry in report['playlist_plans']:
+                entry['playlist_url'] = next(
+                    (row['url'] for row in output['playlists']
+                     if row['work_id'] == entry['work_id']), None)
+            parking_state = journal.get('parking_issue') or {}
+            if parking_state.get('phase') in ('created', 'recovered', 'existing'):
+                parking = {
+                    'url': parking_state.get('url'),
+                    'state': ('recovered' if parking_state.get('recovered')
+                              else parking_state.get('phase')),
+                }
+                if parking_state.get('phase') == 'existing' and parking_duplicate:
+                    parking['issue'] = parking_duplicate
+            comment_url = (journal.get('issue_comment') or {}).get('url')
+        output['operation'] = {
+            'id': operation_id,
+            'journal': str(journal_path.relative_to(root)),
+            'status': journal.get('status'),
+        }
+        output['operation_error'] = operation_error
+        output['remote_status'] = (
+            'incomplete' if operation_error else
+            'complete' if journal.get('status') == 'complete' else 'pending')
+    else:
+        output['remote_status'] = (
+            'unavailable' if ((parking_requested and not gh_available)
+                              or (comment_requested and not gh_available))
+            else 'not_requested')
+
     output['parking_issue'] = parking
-    comment_url, comment_notice = None, None
-    if comment and issue is not None:
-        gh = gh_client or GithubCli(root)
-        if not gh.available():
-            comment_notice = ('gh unavailable: issue comment not posted; the terminal '
-                              'report above is the fallback.')
-        else:
-            try:
-                comment_url = gh.comment_issue(issue, render_issue_comment(output))
-            except (ValueError, OSError) as exc:
-                comment_notice = (f'Issue comment not posted ({exc}); the terminal '
-                                  'report above is the fallback.')
+    if operation_error:
+        if comment_requested:
+            comment_notice = ('External operation incomplete: ' + operation_error
+                              + (f' See {output["operation"]["journal"]}; recover explicitly with '
+                                 f'--recover-operation {operation_id}.'))
     output['comment_url'] = comment_url
     output['comment_notice'] = comment_notice
     return output
@@ -1911,6 +2557,9 @@ def main(argv=None):
                         help='Open a separate issue for tracks without a canonical work (via gh, '
                              'after a duplicate check on the album URL), with advisory '
                              'MusicBrainz evidence; canonisation stays a curator decision')
+    parser.add_argument('--recover-operation',
+                        help='Explicitly resume the journaled external operations for an '
+                             'incomplete registration; inspect its journal first')
     args = parser.parse_args(argv)
     if args.comment and args.issue is None:
         parser.error('--comment requires --issue')
@@ -1946,8 +2595,8 @@ def main(argv=None):
                      canonize=args.canonize, issue=args.issue, work=args.work,
                      whole_recording=args.whole_recording,
                      comment=args.comment, create_parking_issue=args.create_parking_issue,
-                     selector=selector)
-    except ValueError as exc:
+                     selector=selector, recover_operation=args.recover_operation)
+    except (ValueError, OSError) as exc:
         print(f'ERROR: {exc}', file=sys.stderr)
         return 1
     print_report(result, verbose_unattributed=args.verbose_unattributed)
@@ -2066,6 +2715,16 @@ def print_report(result, *, verbose_unattributed=False):
         print(f"Issue comment posted: {result['comment_url']}")
     if result.get('comment_notice'):
         print(f"  {result['comment_notice']}")
+    if result.get('local_status'):
+        print(f"  Local files: {result['local_status']}")
+    if result.get('remote_status'):
+        print(f"  External operations: {result['remote_status']}")
+    if result.get('operation'):
+        operation = result['operation']
+        print(f"  Operation journal: {operation['journal']} "
+              f"(ID {operation['id']}, {operation['status']})")
+    if result.get('operation_error'):
+        print('  Recovery required: ' + result['operation_error'])
 
 
 if __name__ == '__main__':
